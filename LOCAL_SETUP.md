@@ -2,287 +2,115 @@
 
 Run Clicky entirely on your machine. No API keys, no internet, no data leaving your computer.
 
-**What runs locally:**
-- **llama-server** (llama.cpp) — serves Gemma 4 on port 8080 (vision + text AI, replaces Claude)
-- **whisper-server** (whisper.cpp) — speech recognition on port 2022 (replaces AssemblyAI)
-- **Kokoro-FastAPI** — text-to-speech voice on port 8880 (replaces ElevenLabs)
+Local mode uses **two** servers (down from three — Whisper and llama.cpp are gone):
 
-**Minimum hardware:** Apple Silicon Mac (M1 or later), 16 GB unified memory recommended.
+- **LiteRT-LM (Gemma 4 E2B)** — port `8080`. One multimodal model that hears the
+  user's voice, sees their screenshots, and generates the reply. This single model
+  replaces both the old speech-to-text (Whisper) and vision LLM (llama.cpp) steps —
+  the recorded push-to-talk audio goes straight into Gemma, no transcription.
+- **Kokoro-FastAPI** — port `8880`. Text-to-speech for Clicky's spoken replies.
 
----
-
-## Step 1 — Check what you already have installed
-
-Run these commands to see what's already on your machine before installing anything.
-
-### Check llama.cpp
-```bash
-# Is llama-server installed?
-which llama-server
-
-# If installed via Homebrew, check version
-brew info llama.cpp
-```
-
-### Check existing Gemma 4 model files
-llama.cpp uses GGUF model files. They're usually large files sitting somewhere on disk.
-```bash
-# Search for any GGUF files on your machine
-find ~ -name "*.gguf" 2>/dev/null
-
-# Common locations people put them
-ls ~/models/ 2>/dev/null
-ls ~/llama.cpp/models/ 2>/dev/null
-```
-If you find a file with `gemma` and `4` in the name, note the full path — you'll use it in Step 3.
-
-### Check whisper-server
-```bash
-# Is it installed via Homebrew?
-which whisper-server
-
-# Check if it was built manually
-ls ~/whisper.cpp/build/bin/whisper-server 2>/dev/null && echo "found" || echo "not found"
-
-# What Whisper model files are already downloaded?
-ls ~/Library/Caches/whisper/ 2>/dev/null
-ls ~/whisper.cpp/models/ 2>/dev/null
-```
-
-### Check Kokoro
-```bash
-# Is the Python package installed?
-pip3 show kokoro-fastapi 2>/dev/null
-
-# Is Docker available as an alternative?
-docker --version 2>/dev/null
-```
-
-### Check Homebrew (needed for llama.cpp and whisper.cpp)
-```bash
-brew --version
-```
-If Homebrew is not installed, get it at [brew.sh](https://brew.sh).
+**Minimum hardware:** Apple Silicon Mac (M1 or later). With only two models loaded
+(instead of three) local mode fits more comfortably in 16 GB.
 
 ---
 
-## Step 2 — Install everything
+## Step 1 — Models
 
-Skip any section where you already confirmed things are installed in Step 1.
-
-### Install llama.cpp
+Both servers expect their models under `~/models/`:
 
 ```bash
-brew install llama.cpp
+# Gemma 4 E2B for LiteRT-LM (text + image + audio)
+ls ~/models/gemma4-e2b/gemma-4-E2B-it.litertlm
+
+# Kokoro TTS
+ls ~/models/kokoro/kokoro-v1.0.int8.onnx ~/models/kokoro/voices-v1.0.bin
 ```
 
-Confirm it installed:
+The `.litertlm` Gemma 4 model is published by Google on Hugging Face
+(`google-ai-edge` / LiteRT community). Download it with `huggingface-cli` and place
+it at `~/models/gemma4-e2b/gemma-4-E2B-it.litertlm`. The first run also generates
+`*.xnnpack_cache` files next to it (text, audio encoder, audio adapter) — keep them;
+they make subsequent loads fast.
+
+Kokoro model files:
 ```bash
-which llama-server
-# Should print something like /opt/homebrew/bin/llama-server
+mkdir -p ~/models/kokoro && cd ~/models/kokoro
+curl -LO https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.int8.onnx
+curl -LO https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin
 ```
 
 ---
 
-### Download Gemma 4 model files
+## Step 2 — Python environment
 
-llama.cpp uses GGUF files. You need two files for Gemma 4 vision support: the main model and a multimodal projector that lets it understand images.
-
-**Recommended: Gemma 4 12B (best screen understanding)**
-```bash
-# Create a folder for your models
-mkdir -p ~/models
-
-# Download the main model (~8 GB) — quantized for speed on Apple Silicon
-curl -L -o ~/models/gemma-4-12b-q4_k_m.gguf \
-  "https://huggingface.co/ggml-org/gemma-4-12b-GGUF/resolve/main/gemma-4-12b-q4_k_m.gguf"
-
-# Download the vision projector (~950 MB) — required for screenshot understanding
-curl -L -o ~/models/gemma-4-12b-mmproj.gguf \
-  "https://huggingface.co/ggml-org/gemma-4-12b-GGUF/resolve/main/mmproj-BF16.gguf"
-```
-
-**Alternative: Gemma 4 4B (lighter, fits in 8 GB RAM, also supports audio input)**
-```bash
-curl -L -o ~/models/gemma-4-4b-q4_k_m.gguf \
-  "https://huggingface.co/ggml-org/gemma-4-4b-GGUF/resolve/main/gemma-4-4b-q4_k_m.gguf"
-
-curl -L -o ~/models/gemma-4-4b-mmproj.gguf \
-  "https://huggingface.co/ggml-org/gemma-4-4b-GGUF/resolve/main/mmproj-BF16.gguf"
-```
-
-**Which size to pick:**
-| Model | RAM needed | Best for |
-|-------|-----------|----------|
-| 12B | ~10 GB | Best screen understanding, reliable cursor pointing |
-| 4B | ~4 GB | 8 GB machines, also handles audio input natively |
-
-After downloading, confirm both files are present:
-```bash
-ls -lh ~/models/
-# Should show your .gguf files with their sizes
-```
-
----
-
-### Install whisper-server (speech recognition)
+Both servers run from a single virtualenv in `local/venv`:
 
 ```bash
-brew install whisper-cpp
+cd local
+python3 -m venv venv
+./venv/bin/pip install --upgrade pip
+./venv/bin/pip install litert-lm fastapi uvicorn kokoro-onnx soundfile
 ```
 
-On first run, whisper-server downloads the model file automatically. But you can pre-download it now:
-```bash
-# Download the recommended model (~142 MB, fast and accurate)
-whisper-cpp-download-model base.en
-```
-
-**Available model sizes:**
-| Model | Size | Notes |
-|-------|------|-------|
-| `tiny.en` | 75 MB | Fastest, good enough for short commands |
-| `base.en` | 142 MB | Recommended — fast and accurate |
-| `small.en` | 466 MB | Better accuracy, slower |
-| `large-v3-turbo` | 809 MB | Best accuracy |
-
-Check what model files are already on disk:
-```bash
-ls ~/Library/Caches/whisper/
-```
-
----
-
-### Install Kokoro (text-to-speech)
-
-```bash
-pip3 install kokoro-fastapi
-```
-
-Voice model files (~300 MB) download automatically the first time Kokoro starts. You can trigger that download now:
-```bash
-python3 -m kokoro_fastapi --port 8880
-# Wait for "Application startup complete", then Ctrl+C
-```
-
-If you prefer Docker:
-```bash
-docker pull ghcr.io/remsky/kokoro-fastapi-cpu:latest
-```
+`litert-lm` (PyPI package `litert-lm`) bundles the LiteRT runtime and the Gemma
+multimodal engine — no separate llama.cpp or whisper.cpp build required.
 
 ---
 
 ## Step 3 — Start the servers
 
-Every time you want to use Local Mode, open three terminal tabs and run one command per tab.
+Two terminals (or run them in the background):
 
-**Tab 1 — llama-server (Gemma 4)**
-
-Replace the file paths with wherever your GGUF files actually are (from the `ls ~/models/` output above).
 ```bash
-# For the 12B model
-llama-server \
-  --model ~/models/gemma-4-12b-q4_k_m.gguf \
-  --mmproj ~/models/gemma-4-12b-mmproj.gguf \
-  --port 8080 \
-  --n-gpu-layers 99
+# Terminal 1 — Gemma 4 multimodal on :8080
+cd local && ./start_litertlm.sh
 
-# For the 4B model
-llama-server \
-  --model ~/models/gemma-4-4b-q4_k_m.gguf \
-  --mmproj ~/models/gemma-4-4b-mmproj.gguf \
-  --port 8080 \
-  --n-gpu-layers 99
+# Terminal 2 — Kokoro TTS on :8880
+cd local && ./start_kokoro.sh
 ```
-`--n-gpu-layers 99` offloads the entire model to your GPU (Metal on Apple Silicon) for maximum speed.
 
-Wait until you see: `llama server listening`
-
-**Tab 2 — whisper-server**
+Verify both are up:
 ```bash
-whisper-server --model base.en --port 2022
+curl -s http://127.0.0.1:8080/health   # -> {"status":"ok"}
+curl -s http://127.0.0.1:8880/health   # -> {"status":"ok"}
 ```
-Wait until you see: `whisper server listening`
 
-**Tab 3 — Kokoro**
-```bash
-python3 -m kokoro_fastapi --port 8880
-# or with Docker:
-# docker run -p 8880:8880 ghcr.io/remsky/kokoro-fastapi-cpu:latest
-```
-Wait until you see: `Application startup complete`
+The Gemma server loads the model once at startup (a few seconds) and keeps an
+ongoing conversation in memory across turns.
 
 ---
 
-### Verify all three are up
+## Step 4 — Enable Local Mode in the app
 
-```bash
-# llama-server — should return JSON listing available models
-curl http://localhost:8080/v1/models
+Open the Clicky menu-bar panel and turn on **Local Mode**. The subtitle should read
+**“Gemma 4 (LiteRT-LM) · Kokoro”**. Hold **ctrl + option** and speak — your voice and
+a screenshot of your screen(s) go straight to Gemma, and the reply is streamed back
+sentence-by-sentence through Kokoro.
 
-# whisper-server — should respond (not "connection refused")
-curl http://localhost:2022/
+---
 
-# Kokoro — should return a list of voices
-curl http://localhost:8880/v1/voices
+## How it works
+
+```
+push-to-talk audio  ┐
+screenshot(s)       ┼─►  LiteRT-LM (Gemma 4, :8080)  ──►  streamed text
+                    ┘                                          │
+                                          sentence-by-sentence ▼
+                                                  Kokoro TTS (:8880)  ──►  speaker
 ```
 
-All three should respond before you switch on Local Mode in Clicky.
-
----
-
-## Step 4 — Enable Local Mode in Clicky
-
-1. Click the Clicky icon in your menu bar
-2. Find the **Local Mode** toggle — it shows the current backend underneath (`Claude · AssemblyAI · ElevenLabs`)
-3. Flip it on — it switches to `llama.cpp · Whisper · Kokoro`
-4. Hold `Control+Option` and ask something
-
----
-
-## Managing model files
-
-```bash
-# See all GGUF model files and their sizes
-find ~ -name "*.gguf" -exec ls -lh {} \;
-
-# See Whisper model files
-ls -lh ~/Library/Caches/whisper/
-
-# Free up space by deleting a model you no longer use
-rm ~/models/gemma-4-4b-q4_k_m.gguf
-rm ~/models/gemma-4-4b-mmproj.gguf
-```
-
-To download a newer version of Gemma 4 in the future, re-run the `curl` commands from Step 2 with updated filenames from [huggingface.co/ggml-org](https://huggingface.co/ggml-org).
-
----
+- The app records your voice as 16 kHz mono WAV and sends it as a base64 blob — Gemma
+  transcribes-and-understands in one pass, so there is no separate STT latency.
+- Each finished sentence is spoken via Kokoro while Gemma is still generating the
+  next one, minimizing time-to-first-audio.
+- `[POINT:x,y:label:screenN]` tags in Gemma's reply drive the blue cursor overlay,
+  exactly as in cloud mode.
 
 ## Troubleshooting
 
-**"Connection refused" when using Local Mode**
-One of the three servers isn't running. Run the verify commands above to find which one, then start it.
-
-**llama-server crashes on startup**
-The model file may be corrupted or the wrong format. Re-download it. Also confirm both the main model and the `mmproj` file are present — llama-server needs both for vision.
-
-**Whisper returns empty transcripts**
-Try a larger model: replace `base.en` with `small.en`. Also check the whisper-server terminal for errors.
-
-**Gemma 4 is very slow**
-Confirm Metal GPU offload is working:
-```bash
-# While llama-server is running with --n-gpu-layers 99, watch the output
-# It should say something like "offloaded XX/XX layers to GPU"
-```
-If it shows 0 layers on GPU, your model may be too large for your RAM — switch to the 4B model.
-
-**Kokoro produces no audio**
-On first run it downloads voice files. Check the Kokoro terminal and wait for the download to finish before using Local Mode.
-
-**whisper-cpp-download-model command not found**
-```bash
-# Try the full path
-/opt/homebrew/bin/whisper-cpp-download-model base.en
-# or trigger the download by just starting the server once:
-whisper-server --model base.en --port 2022
-```
+- **`curl :8080/health` fails** — the Gemma server didn't start. Check the terminal
+  for a missing-model or missing-dependency error; confirm Step 1 and Step 2.
+- **Slow first response** — the very first turn after launch warms caches; later turns
+  are faster. Running fewer other apps frees memory on 16 GB machines.
+- **No voice output** — confirm the Kokoro server is healthy on :8880.

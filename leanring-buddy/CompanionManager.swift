@@ -90,9 +90,16 @@ final class CompanionManager: ObservableObject {
         ? true
         : UserDefaults.standard.bool(forKey: "isLocalModeEnabled")
 
-    private lazy var localLlamaAPI: LocalLlamaAPI = {
-        return LocalLlamaAPI()
+    /// Local mode: Gemma 4 multimodal (voice + screenshots + text) via litert-lm.
+    /// Replaces both the old Whisper transcription and llama.cpp vision LLM.
+    private lazy var liteRTLMClient: LiteRTLMClient = {
+        return LiteRTLMClient()
     }()
+
+    /// The litert-lm server keeps conversation history across turns. We tell it to
+    /// reset on the first turn after launch (or after a backend switch) so a new
+    /// session starts clean; subsequent turns build on that conversation.
+    private var hasStartedGemmaConversation = false
 
     private lazy var localKokoroTTSClient: LocalKokoroTTSClient = {
         return LocalKokoroTTSClient()
@@ -103,17 +110,20 @@ final class CompanionManager: ObservableObject {
         UserDefaults.standard.set(enabled, forKey: "isLocalModeEnabled")
 
         let newTranscriptionProvider: any BuddyTranscriptionProvider = enabled
-            ? BuddyTranscriptionProviderFactory.makeLocalWhisperProvider()
+            ? BuddyTranscriptionProviderFactory.makeLiteRTLMAudioCaptureProvider()
             : BuddyTranscriptionProviderFactory.makeDefaultProvider()
         buddyDictationManager.switchTranscriptionProvider(to: newTranscriptionProvider)
+
+        // A fresh backend means a fresh server-side Gemma conversation next turn.
+        hasStartedGemmaConversation = false
 
         print("🏠 Local mode \(enabled ? "enabled" : "disabled")")
     }
 
     // MARK: - Active AI client helpers
 
-    /// Routes image+text requests to either the local llama-server or Claude
-    /// depending on the current mode.
+    /// Cloud (text + image) chat via Claude. Local mode no longer uses this — it
+    /// sends voice + screenshots straight to Gemma via `sendAudioToGemmaWithScreenshot`.
     private func analyzeImageStreamingWithActiveAIClient(
         images: [(data: Data, label: String)],
         systemPrompt: String,
@@ -121,23 +131,13 @@ final class CompanionManager: ObservableObject {
         userPrompt: String,
         onTextChunk: @MainActor @Sendable (String) -> Void
     ) async throws -> (text: String, duration: TimeInterval) {
-        if isLocalModeEnabled {
-            return try await localLlamaAPI.analyzeImageStreaming(
-                images: images,
-                systemPrompt: systemPrompt,
-                conversationHistory: conversationHistory,
-                userPrompt: userPrompt,
-                onTextChunk: onTextChunk
-            )
-        } else {
-            return try await claudeAPI.analyzeImageStreaming(
-                images: images,
-                systemPrompt: systemPrompt,
-                conversationHistory: conversationHistory,
-                userPrompt: userPrompt,
-                onTextChunk: onTextChunk
-            )
-        }
+        return try await claudeAPI.analyzeImageStreaming(
+            images: images,
+            systemPrompt: systemPrompt,
+            conversationHistory: conversationHistory,
+            userPrompt: userPrompt,
+            onTextChunk: onTextChunk
+        )
     }
 
     private func speakTextWithActiveTTSClient(_ text: String) async throws {
@@ -253,7 +253,7 @@ final class CompanionManager: ObservableObject {
         // we need to explicitly switch it here if local mode was already on.
         if isLocalModeEnabled {
             buddyDictationManager.switchTranscriptionProvider(
-                to: BuddyTranscriptionProviderFactory.makeLocalWhisperProvider()
+                to: BuddyTranscriptionProviderFactory.makeLiteRTLMAudioCaptureProvider()
             )
         }
 
@@ -598,11 +598,20 @@ final class CompanionManager: ObservableObject {
                     updateDraftText: { _ in
                         // Partial transcripts are hidden (waveform-only UI)
                     },
-                    submitDraftText: { [weak self] finalTranscript in
-                        self?.lastTranscript = finalTranscript
-                        print("🗣️ Companion received transcript: \(finalTranscript)")
-                        ClickyAnalytics.trackUserMessageSent(transcript: finalTranscript)
-                        self?.sendTranscriptToClaudeWithScreenshot(transcript: finalTranscript)
+                    submitDraftText: { [weak self] finalResult in
+                        guard let self else { return }
+                        if self.isLocalModeEnabled {
+                            // In local mode `finalResult` is base64 WAV of the user's
+                            // voice — Gemma hears it directly, no transcription.
+                            print("🗣️ Companion captured voice (\(finalResult.count) b64 chars)")
+                            ClickyAnalytics.trackUserMessageSent(transcript: "[voice]")
+                            self.sendAudioToGemmaWithScreenshot(audioBase64WAV: finalResult)
+                        } else {
+                            self.lastTranscript = finalResult
+                            print("🗣️ Companion received transcript: \(finalResult)")
+                            ClickyAnalytics.trackUserMessageSent(transcript: finalResult)
+                            self.sendTranscriptToClaudeWithScreenshot(transcript: finalResult)
+                        }
                     }
                 )
             }
@@ -691,13 +700,54 @@ final class CompanionManager: ObservableObject {
                     (userPlaceholder: entry.userTranscript, assistantResponse: entry.assistantResponse)
                 }
 
+                // In local mode, speak each sentence the instant the model finishes
+                // it — synthesizing sentence N's audio while the model is still
+                // generating sentence N+1. This overlaps the LLM and TTS stages
+                // instead of running them back-to-back, slashing time-to-first-audio.
+                let useStreamingTTS = isLocalModeEnabled
+                let sentenceExtractor = IncrementalSentenceExtractor()
+                let (sentenceStream, sentenceContinuation) = AsyncStream.makeStream(of: String.self)
+                var streamingTTSConsumerTask: Task<Void, Never>? = nil
+
+                if useStreamingTTS {
+                    let kokoroClient = localKokoroTTSClient
+                    streamingTTSConsumerTask = Task { @MainActor in
+                        var hasStartedSpeaking = false
+                        // Sentences arrive in order; awaiting each enqueue keeps
+                        // playback order correct while still overlapping synthesis
+                        // with the previous chunk's playback.
+                        for await completedSentence in sentenceStream {
+                            if Task.isCancelled { break }
+                            do {
+                                try await kokoroClient.enqueueSpeechChunk(completedSentence)
+                                if !hasStartedSpeaking {
+                                    hasStartedSpeaking = true
+                                    self.voiceState = .responding
+                                }
+                            } catch {
+                                print("⚠️ Streaming TTS chunk error: \(error)")
+                            }
+                        }
+                    }
+                }
+
+                // Ensure the sentence stream is always closed and the consumer
+                // task torn down, even if the response is cancelled mid-flight.
+                defer {
+                    sentenceContinuation.finish()
+                    streamingTTSConsumerTask?.cancel()
+                }
+
                 let (fullResponseText, _) = try await analyzeImageStreamingWithActiveAIClient(
                     images: labeledImages,
                     systemPrompt: Self.companionVoiceResponseSystemPrompt,
                     conversationHistory: historyForAPI,
                     userPrompt: transcript,
-                    onTextChunk: { _ in
-                        // No streaming text display — spinner stays until TTS plays
+                    onTextChunk: { accumulatedText in
+                        guard useStreamingTTS else { return }
+                        for completedSentence in sentenceExtractor.newCompletedSentences(fromAccumulatedText: accumulatedText) {
+                            sentenceContinuation.yield(completedSentence)
+                        }
                     }
                 )
 
@@ -780,7 +830,19 @@ final class CompanionManager: ObservableObject {
 
                 // Play the response via TTS. Keep the spinner (processing state)
                 // until the audio actually starts playing, then switch to responding.
-                if !spokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if useStreamingTTS {
+                    // Most sentences were already spoken as they streamed in. Flush
+                    // any trailing partial sentence (the [POINT:...] tag is already
+                    // excluded since it lives past the first '['), then wait for all
+                    // sentences to finish synthesizing/enqueuing. Playback continues
+                    // on the Kokoro client's own queue after this returns.
+                    let remainingSpokenText = sentenceExtractor.remainingSpeakableText(fromFinalText: fullResponseText)
+                    if !remainingSpokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        sentenceContinuation.yield(remainingSpokenText)
+                    }
+                    sentenceContinuation.finish()
+                    await streamingTTSConsumerTask?.value
+                } else if !spokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     do {
                         try await speakTextWithActiveTTSClient(spokenText)
                         // speakText returns after player.play() — audio is now playing
@@ -804,6 +866,158 @@ final class CompanionManager: ObservableObject {
                 scheduleTransientHideIfNeeded()
             }
         }
+    }
+
+    /// Local mode: send the user's recorded voice plus screenshot(s) straight to
+    /// the Gemma 4 multimodal model (litert-lm). Gemma hears the audio and sees the
+    /// screen in one pass — no transcription step. Mirrors the Claude path's
+    /// streaming-sentence TTS and [POINT:...] handling. Conversation history is kept
+    /// server-side by litert-lm, so we don't track it here.
+    private func sendAudioToGemmaWithScreenshot(audioBase64WAV: String) {
+        currentResponseTask?.cancel()
+        stopActiveTTSClientPlayback()
+
+        currentResponseTask = Task {
+            voiceState = .processing
+
+            do {
+                let screenCaptures = try await CompanionScreenCaptureUtility.captureAllScreensAsJPEG()
+                guard !Task.isCancelled else { return }
+
+                let imageDataArray = screenCaptures.map { $0.imageData }
+                // Labels carry each screenshot's pixel dimensions so Gemma's [POINT:]
+                // coordinates land in the right coordinate space.
+                let imageLabels = screenCaptures.map { capture in
+                    "\(capture.label) (image dimensions: \(capture.screenshotWidthInPixels)x\(capture.screenshotHeightInPixels) pixels)"
+                }
+
+                // Speak each sentence the instant Gemma finishes it, overlapping
+                // synthesis of the next sentence with playback of the current one.
+                let sentenceExtractor = IncrementalSentenceExtractor()
+                let (sentenceStream, sentenceContinuation) = AsyncStream.makeStream(of: String.self)
+                let kokoroClient = localKokoroTTSClient
+                let streamingTTSConsumerTask: Task<Void, Never> = Task { @MainActor in
+                    var hasStartedSpeaking = false
+                    for await completedSentence in sentenceStream {
+                        if Task.isCancelled { break }
+                        do {
+                            try await kokoroClient.enqueueSpeechChunk(completedSentence)
+                            if !hasStartedSpeaking {
+                                hasStartedSpeaking = true
+                                self.voiceState = .responding
+                            }
+                        } catch {
+                            print("⚠️ Streaming TTS chunk error: \(error)")
+                        }
+                    }
+                }
+
+                defer {
+                    sentenceContinuation.finish()
+                    streamingTTSConsumerTask.cancel()
+                }
+
+                // Reset the server-side conversation on the first turn after launch
+                // (or after a backend switch); build on it thereafter.
+                let resetConversation = !hasStartedGemmaConversation
+                hasStartedGemmaConversation = true
+
+                let (fullResponseText, _) = try await liteRTLMClient.streamResponse(
+                    audioBase64WAV: audioBase64WAV,
+                    images: imageDataArray,
+                    imageLabels: imageLabels,
+                    systemPrompt: Self.companionVoiceResponseSystemPrompt,
+                    resetConversation: resetConversation,
+                    onTextChunk: { accumulatedText in
+                        for completedSentence in sentenceExtractor.newCompletedSentences(fromAccumulatedText: accumulatedText) {
+                            sentenceContinuation.yield(completedSentence)
+                        }
+                    }
+                )
+
+                guard !Task.isCancelled else { return }
+
+                let parseResult = Self.parsePointingCoordinates(from: fullResponseText)
+                // Switch to idle before pointing so the triangle is visible to fly.
+                if parseResult.coordinate != nil {
+                    voiceState = .idle
+                }
+                applyElementPointing(parseResult, screenCaptures: screenCaptures)
+
+                ClickyAnalytics.trackAIResponseReceived(response: parseResult.spokenText)
+
+                // Flush the trailing partial sentence, then wait for all sentences
+                // to finish synthesizing/enqueuing (playback continues on its queue).
+                let remainingSpokenText = sentenceExtractor.remainingSpeakableText(fromFinalText: fullResponseText)
+                if !remainingSpokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    sentenceContinuation.yield(remainingSpokenText)
+                }
+                sentenceContinuation.finish()
+                await streamingTTSConsumerTask.value
+            } catch is CancellationError {
+                // User spoke again — response was interrupted
+            } catch {
+                ClickyAnalytics.trackResponseError(error: error.localizedDescription)
+                print("⚠️ Gemma response error: \(error)")
+                speakCreditsErrorFallback()
+            }
+
+            if !Task.isCancelled {
+                voiceState = .idle
+                scheduleTransientHideIfNeeded()
+            }
+        }
+    }
+
+    /// Applies a parsed [POINT:...] result: maps the screenshot-pixel coordinate to
+    /// the right monitor's global AppKit coordinate and triggers the cursor flight.
+    /// Shared by the Claude (cloud) and Gemma (local) response paths.
+    private func applyElementPointing(
+        _ parseResult: PointingParseResult,
+        screenCaptures: [CompanionScreenCapture]
+    ) {
+        // Pick the screen capture matching the model's screen number, falling back
+        // to the cursor screen if not specified.
+        let targetScreenCapture: CompanionScreenCapture? = {
+            if let screenNumber = parseResult.screenNumber,
+               screenNumber >= 1 && screenNumber <= screenCaptures.count {
+                return screenCaptures[screenNumber - 1]
+            }
+            return screenCaptures.first(where: { $0.isCursorScreen })
+        }()
+
+        guard let pointCoordinate = parseResult.coordinate,
+              let targetScreenCapture else {
+            print("🎯 Element pointing: \(parseResult.elementLabel ?? "no element")")
+            return
+        }
+
+        // Coordinates are in the screenshot's pixel space (top-left origin). Scale to
+        // the display's point space, then convert to AppKit global coords.
+        let screenshotWidth = CGFloat(targetScreenCapture.screenshotWidthInPixels)
+        let screenshotHeight = CGFloat(targetScreenCapture.screenshotHeightInPixels)
+        let displayWidth = CGFloat(targetScreenCapture.displayWidthInPoints)
+        let displayHeight = CGFloat(targetScreenCapture.displayHeightInPoints)
+        let displayFrame = targetScreenCapture.displayFrame
+
+        let clampedX = max(0, min(pointCoordinate.x, screenshotWidth))
+        let clampedY = max(0, min(pointCoordinate.y, screenshotHeight))
+
+        let displayLocalX = clampedX * (displayWidth / screenshotWidth)
+        let displayLocalY = clampedY * (displayHeight / screenshotHeight)
+
+        // Convert from top-left origin (screenshot) to bottom-left origin (AppKit)
+        let appKitY = displayHeight - displayLocalY
+
+        let globalLocation = CGPoint(
+            x: displayLocalX + displayFrame.origin.x,
+            y: appKitY + displayFrame.origin.y
+        )
+
+        detectedElementScreenLocation = globalLocation
+        detectedElementDisplayFrame = displayFrame
+        ClickyAnalytics.trackElementPointed(elementLabel: parseResult.elementLabel)
+        print("🎯 Element pointing: (\(Int(pointCoordinate.x)), \(Int(pointCoordinate.y))) → \"\(parseResult.elementLabel ?? "element")\"")
     }
 
     /// If the cursor is in transient mode (user toggled "Show Clicky" off),
@@ -1104,5 +1318,77 @@ final class CompanionManager: ObservableObject {
                 print("⚠️ Onboarding demo error: \(error)")
             }
         }
+    }
+}
+
+/// Incrementally pulls complete sentences out of a growing, streamed response so
+/// each one can be sent to TTS the moment it finishes — instead of waiting for the
+/// whole response. Tracks how much speakable text has already been handed out so
+/// repeated calls with the ever-larger accumulated text never re-emit a sentence.
+///
+/// The "speakable region" is everything before the first '[' character, which is
+/// where Claude/llama appends its `[POINT:x,y:label]` tag. Excluding it keeps the
+/// pointing tag out of the spoken audio.
+@MainActor
+final class IncrementalSentenceExtractor {
+    /// How many characters of the speakable region have already been emitted
+    /// (either as a completed sentence or as the final flushed remainder).
+    private var emittedSpeakableCharacterCount = 0
+
+    /// Returns any complete sentences that have newly appeared in `accumulatedText`
+    /// since the last call. A sentence is "complete" when it ends in '.', '!', '?',
+    /// or a newline that is followed by whitespace — requiring a following
+    /// whitespace avoids splitting inside things like "3.5" while text is mid-stream.
+    func newCompletedSentences(fromAccumulatedText accumulatedText: String) -> [String] {
+        let speakableCharacters = Array(Self.speakableRegion(of: accumulatedText))
+        guard speakableCharacters.count > emittedSpeakableCharacterCount else { return [] }
+
+        var completedSentences: [String] = []
+        var currentSentenceStartIndex = emittedSpeakableCharacterCount
+        var scanIndex = emittedSpeakableCharacterCount
+
+        while scanIndex < speakableCharacters.count {
+            let character = speakableCharacters[scanIndex]
+            let isSentenceEndingPunctuation = character == "." || character == "!" || character == "?" || character == "\n"
+
+            if isSentenceEndingPunctuation {
+                let nextCharacterIndex = scanIndex + 1
+                let isConfirmedBoundary = nextCharacterIndex < speakableCharacters.count
+                    && speakableCharacters[nextCharacterIndex].isWhitespace
+
+                if isConfirmedBoundary {
+                    let sentence = String(speakableCharacters[currentSentenceStartIndex...scanIndex])
+                    completedSentences.append(sentence)
+                    currentSentenceStartIndex = nextCharacterIndex
+                    scanIndex = nextCharacterIndex
+                    continue
+                }
+            }
+            scanIndex += 1
+        }
+
+        emittedSpeakableCharacterCount = currentSentenceStartIndex
+        return completedSentences
+    }
+
+    /// Returns whatever speakable text is left over after the last completed
+    /// sentence — the final, possibly-unpunctuated trailing fragment. Call once
+    /// when the response is fully received.
+    func remainingSpeakableText(fromFinalText finalText: String) -> String {
+        let speakableCharacters = Array(Self.speakableRegion(of: finalText))
+        guard speakableCharacters.count > emittedSpeakableCharacterCount else { return "" }
+
+        let remainder = String(speakableCharacters[emittedSpeakableCharacterCount...])
+        emittedSpeakableCharacterCount = speakableCharacters.count
+        return remainder
+    }
+
+    /// Everything before the first '[' — i.e. the response minus any trailing
+    /// `[POINT:...]` tag that should never be spoken aloud.
+    private static func speakableRegion(of text: String) -> String {
+        if let bracketIndex = text.firstIndex(of: "[") {
+            return String(text[..<bracketIndex])
+        }
+        return text
     }
 }

@@ -34,7 +34,6 @@ enum BuddyTranscriptionProviderFactory {
         case assemblyAI = "assemblyai"
         case openAI = "openai"
         case appleSpeech = "apple"
-        case whisperLocal = "whisper"
     }
 
     static func makeDefaultProvider() -> any BuddyTranscriptionProvider {
@@ -43,8 +42,11 @@ enum BuddyTranscriptionProviderFactory {
         return provider
     }
 
-    static func makeLocalWhisperProvider() -> any BuddyTranscriptionProvider {
-        return LocalWhisperTranscriptionProvider()
+    /// Local mode no longer transcribes — the user's voice goes straight to the
+    /// Gemma 4 multimodal model. This provider just captures the push-to-talk audio
+    /// and hands it back as a base64 WAV for CompanionManager to forward to Gemma.
+    static func makeLiteRTLMAudioCaptureProvider() -> any BuddyTranscriptionProvider {
+        return LiteRTLMAudioCaptureProvider()
     }
 
     private static func resolveProvider() -> any BuddyTranscriptionProvider {
@@ -55,10 +57,6 @@ enum BuddyTranscriptionProviderFactory {
 
         let assemblyAIProvider = AssemblyAIStreamingTranscriptionProvider()
         let openAIProvider = OpenAIAudioTranscriptionProvider()
-
-        if preferredProvider == .whisperLocal {
-            return LocalWhisperTranscriptionProvider()
-        }
 
         if preferredProvider == .appleSpeech {
             return AppleSpeechTranscriptionProvider()

@@ -661,7 +661,7 @@ struct CompanionPanelView: View {
                     Text("Local Mode")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(DS.Colors.textSecondary)
-                    Text(companionManager.isLocalModeEnabled ? "llama.cpp · Whisper · Kokoro" : "Claude · AssemblyAI · ElevenLabs")
+                    Text(companionManager.isLocalModeEnabled ? "Gemma 4 (LiteRT-LM) · Kokoro" : "Claude · AssemblyAI · ElevenLabs")
                         .font(.system(size: 10))
                         .foregroundColor(DS.Colors.textTertiary)
                 }

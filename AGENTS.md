@@ -48,6 +48,10 @@ Worker vars: `ELEVENLABS_VOICE_ID`
 
 **Transient Cursor Mode**: When "Show Clicky" is off, pressing the hotkey fades in the cursor overlay for the duration of the interaction (recording → response → TTS → optional pointing), then fades it out automatically after 1 second of inactivity.
 
+**Local Mode (Gemma 4 multimodal via LiteRT-LM)**: When Local Mode is on, Clicky runs entirely on-device with two servers instead of the cloud stack. A single **Gemma 4 E2B** model served by **LiteRT-LM** (`local/litertlm_server.py`, port `8080`) replaces *both* speech-to-text and the vision LLM: the user's recorded push-to-talk audio (base64 WAV) and screenshot(s) are sent straight to Gemma, which hears the voice, sees the screen, and streams the reply — there is no separate transcription step. `LiteRTLMAudioCaptureProvider` reuses the dictation/audio-capture pipeline but, instead of transcribing, hands back the recorded WAV; `CompanionManager.sendAudioToGemmaWithScreenshot` forwards it to the server via `LiteRTLMClient` (SSE streaming). Conversation history is kept server-side by LiteRT-LM (the app sends `reset` on the first turn after launch). TTS is still **Kokoro** (`local/kokoro_server.py`, port `8880`). The cloud path (AssemblyAI → Claude → ElevenLabs) is unchanged and used when Local Mode is off.
+
+**Streaming Sentence TTS**: In local mode, `CompanionManager` does not wait for the full Gemma response before speaking. `IncrementalSentenceExtractor` pulls complete sentences out of the streaming response as they finish (excluding the trailing `[POINT:...]` tag, which lives past the first `[`), and feeds each to `LocalKokoroTTSClient.enqueueSpeechChunk`. Sentence N's audio synthesizes while the model is still generating sentence N+1, and the Kokoro client plays chunks back-to-back via an internal `AVAudioPlayerDelegate` queue. This overlaps the LLM and TTS stages instead of summing them, cutting time-to-first-audio. Local clients connect to `127.0.0.1` (not `localhost`) to avoid the IPv6 `::1` connect-then-retry penalty.
+
 ## Key Files
 
 | File | Lines | Purpose |
