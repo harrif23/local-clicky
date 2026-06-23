@@ -10,7 +10,6 @@
 import AVFoundation
 import Combine
 import Foundation
-import PostHog
 import ScreenCaptureKit
 import SwiftUI
 
@@ -24,7 +23,6 @@ enum CompanionVoiceState {
 @MainActor
 final class CompanionManager: ObservableObject {
     @Published private(set) var voiceState: CompanionVoiceState = .idle
-    @Published private(set) var lastTranscript: String?
     @Published private(set) var currentAudioPowerLevel: CGFloat = 0
     @Published private(set) var hasAccessibilityPermission = false
     @Published private(set) var hasScreenRecordingPermission = false
@@ -68,101 +66,31 @@ final class CompanionManager: ObservableObject {
     // Response text is now displayed inline on the cursor overlay via
     // streamingResponseText, so no separate response overlay manager is needed.
 
-    /// Base URL for the Cloudflare Worker proxy. All API requests route
-    /// through this so keys never ship in the app binary.
-    private static let workerBaseURL = "https://your-worker-name.your-subdomain.workers.dev"
+    // MARK: - Local AI backends (Gemma 4 via LiteRT-LM + Kokoro)
 
-    private lazy var claudeAPI: ClaudeAPI = {
-        return ClaudeAPI(proxyURL: "\(Self.workerBaseURL)/chat", model: selectedModel)
-    }()
-
-    private lazy var elevenLabsTTSClient: ElevenLabsTTSClient = {
-        return ElevenLabsTTSClient(proxyURL: "\(Self.workerBaseURL)/tts")
-    }()
-
-    // MARK: - Local Mode (llama.cpp + Whisper + Kokoro)
-
-    /// When true, all AI calls go to locally running servers instead of cloud APIs.
-    /// llama-server at :8080 replaces Claude, whisper-server at :2022 replaces
-    /// AssemblyAI, and Kokoro-FastAPI at :8880 replaces ElevenLabs.
-    /// Persisted to UserDefaults so the choice survives app restarts.
-    @Published var isLocalModeEnabled: Bool = UserDefaults.standard.object(forKey: "isLocalModeEnabled") == nil
-        ? true
-        : UserDefaults.standard.bool(forKey: "isLocalModeEnabled")
-
-    /// Local mode: Gemma 4 multimodal (voice + screenshots + text) via litert-lm.
-    /// Replaces both the old Whisper transcription and llama.cpp vision LLM.
+    /// Gemma 4 multimodal (voice + screenshots + text) served locally by litert-lm.
+    /// A single on-device model — there is no cloud and no separate transcription.
     private lazy var liteRTLMClient: LiteRTLMClient = {
         return LiteRTLMClient()
     }()
 
     /// The litert-lm server keeps conversation history across turns. We tell it to
-    /// reset on the first turn after launch (or after a backend switch) so a new
-    /// session starts clean; subsequent turns build on that conversation.
+    /// reset on the first turn after launch so a new session starts clean;
+    /// subsequent turns build on that conversation.
     private var hasStartedGemmaConversation = false
 
+    /// Local text-to-speech via the Kokoro server.
     private lazy var localKokoroTTSClient: LocalKokoroTTSClient = {
         return LocalKokoroTTSClient()
     }()
 
-    func setLocalModeEnabled(_ enabled: Bool) {
-        isLocalModeEnabled = enabled
-        UserDefaults.standard.set(enabled, forKey: "isLocalModeEnabled")
-
-        let newTranscriptionProvider: any BuddyTranscriptionProvider = enabled
-            ? BuddyTranscriptionProviderFactory.makeLiteRTLMAudioCaptureProvider()
-            : BuddyTranscriptionProviderFactory.makeDefaultProvider()
-        buddyDictationManager.switchTranscriptionProvider(to: newTranscriptionProvider)
-
-        // A fresh backend means a fresh server-side Gemma conversation next turn.
-        hasStartedGemmaConversation = false
-
-        print("🏠 Local mode \(enabled ? "enabled" : "disabled")")
-    }
-
-    // MARK: - Active AI client helpers
-
-    /// Cloud (text + image) chat via Claude. Local mode no longer uses this — it
-    /// sends voice + screenshots straight to Gemma via `sendAudioToGemmaWithScreenshot`.
-    private func analyzeImageStreamingWithActiveAIClient(
-        images: [(data: Data, label: String)],
-        systemPrompt: String,
-        conversationHistory: [(userPlaceholder: String, assistantResponse: String)],
-        userPrompt: String,
-        onTextChunk: @MainActor @Sendable (String) -> Void
-    ) async throws -> (text: String, duration: TimeInterval) {
-        return try await claudeAPI.analyzeImageStreaming(
-            images: images,
-            systemPrompt: systemPrompt,
-            conversationHistory: conversationHistory,
-            userPrompt: userPrompt,
-            onTextChunk: onTextChunk
-        )
-    }
-
-    private func speakTextWithActiveTTSClient(_ text: String) async throws {
-        if isLocalModeEnabled {
-            try await localKokoroTTSClient.speakText(text)
-        } else {
-            try await elevenLabsTTSClient.speakText(text)
-        }
-    }
-
     private func stopActiveTTSClientPlayback() {
-        if isLocalModeEnabled {
-            localKokoroTTSClient.stopPlayback()
-        } else {
-            elevenLabsTTSClient.stopPlayback()
-        }
+        localKokoroTTSClient.stopPlayback()
     }
 
     private var isActiveTTSClientPlaying: Bool {
-        isLocalModeEnabled ? localKokoroTTSClient.isPlaying : elevenLabsTTSClient.isPlaying
+        localKokoroTTSClient.isPlaying
     }
-
-    /// Conversation history so Claude remembers prior exchanges within a session.
-    /// Each entry is the user's transcript and Claude's response.
-    private var conversationHistory: [(userTranscript: String, assistantResponse: String)] = []
 
     /// The currently running AI response task, if any. Cancelled when the user
     /// speaks again so a new response can begin immediately.
@@ -186,18 +114,6 @@ final class CompanionManager: ObservableObject {
     /// Whether the blue cursor overlay is currently visible on screen.
     /// Used by the panel to show accurate status text ("Active" vs "Ready").
     @Published private(set) var isOverlayVisible: Bool = false
-
-    /// The Claude model used for voice responses. Persisted to UserDefaults.
-    @Published var selectedModel: String = UserDefaults.standard.string(forKey: "selectedClaudeModel") ?? "claude-sonnet-4-6"
-
-    func setSelectedModel(_ model: String) {
-        selectedModel = model
-        UserDefaults.standard.set(model, forKey: "selectedClaudeModel")
-        // Only relevant for cloud mode — local llama-server uses whatever model was loaded at startup
-        if !isLocalModeEnabled {
-            claudeAPI.model = model
-        }
-    }
 
     /// User preference for whether the Clicky cursor should be shown.
     /// When toggled off, the overlay is hidden and push-to-talk is disabled.
@@ -248,21 +164,8 @@ final class CompanionManager: ObservableObject {
         bindVoiceStateObservation()
         bindAudioPowerLevel()
         bindShortcutTransitions()
-        // Apply the persisted local mode choice to the transcription provider.
-        // BuddyDictationManager always initializes with the cloud default, so
-        // we need to explicitly switch it here if local mode was already on.
-        if isLocalModeEnabled {
-            buddyDictationManager.switchTranscriptionProvider(
-                to: BuddyTranscriptionProviderFactory.makeLiteRTLMAudioCaptureProvider()
-            )
-        }
-
-        // Eagerly touch the Claude API so its TLS warmup handshake completes
-        // well before the onboarding demo fires at ~40s into the video.
-        // Skip in local mode — there's no TLS handshake to warm up.
-        if !isLocalModeEnabled {
-            _ = claudeAPI
-        }
+        // BuddyDictationManager already initializes with the Gemma voice-capture
+        // provider (the only provider), so there's nothing to switch here.
 
         // If the user already completed onboarding AND all permissions are
         // still granted, show the cursor overlay immediately. If permissions
@@ -287,7 +190,6 @@ final class CompanionManager: ObservableObject {
         // again on future launches — the cursor will auto-show instead
         hasCompletedOnboarding = true
 
-        ClickyAnalytics.trackOnboardingStarted()
 
         // Play Besaid theme at 60% volume, fade out after 1m 30s
         startOnboardingMusic()
@@ -303,7 +205,6 @@ final class CompanionManager: ObservableObject {
     /// is already visible so we just restart the welcome animation and video.
     func replayOnboarding() {
         NotificationCenter.default.post(name: .clickyDismissPanel, object: nil)
-        ClickyAnalytics.trackOnboardingReplayed()
         startOnboardingMusic()
         // Tear down any existing overlays and recreate with isFirstAppearance = true
         overlayWindowManager.hasShownOverlayBefore = false
@@ -412,13 +313,10 @@ final class CompanionManager: ObservableObject {
 
         // Track individual permission grants as they happen
         if !previouslyHadAccessibility && hasAccessibilityPermission {
-            ClickyAnalytics.trackPermissionGranted(permission: "accessibility")
         }
         if !previouslyHadScreenRecording && hasScreenRecordingPermission {
-            ClickyAnalytics.trackPermissionGranted(permission: "screen_recording")
         }
         if !previouslyHadMicrophone && hasMicrophonePermission {
-            ClickyAnalytics.trackPermissionGranted(permission: "microphone")
         }
         // Screen content permission is persisted — once the user has approved the
         // SCShareableContent picker, we don't need to re-check it.
@@ -427,7 +325,6 @@ final class CompanionManager: ObservableObject {
         }
 
         if !previouslyHadAll && allPermissionsGranted {
-            ClickyAnalytics.trackAllPermissionsGranted()
         }
     }
 
@@ -460,7 +357,6 @@ final class CompanionManager: ObservableObject {
                     guard didCapture else { return }
                     hasScreenContentPermission = true
                     UserDefaults.standard.set(true, forKey: "hasScreenContentPermission")
-                    ClickyAnalytics.trackPermissionGranted(permission: "screen_content")
 
                     // If onboarding was already completed, show the cursor overlay now
                     if hasCompletedOnboarding && allPermissionsGranted && !isOverlayVisible && isClickyCursorEnabled {
@@ -589,8 +485,6 @@ final class CompanionManager: ObservableObject {
             }
     
 
-            ClickyAnalytics.trackPushToTalkStarted()
-
             pendingKeyboardShortcutStartTask?.cancel()
             pendingKeyboardShortcutStartTask = Task {
                 await buddyDictationManager.startPushToTalkFromKeyboardShortcut(
@@ -600,18 +494,10 @@ final class CompanionManager: ObservableObject {
                     },
                     submitDraftText: { [weak self] finalResult in
                         guard let self else { return }
-                        if self.isLocalModeEnabled {
-                            // In local mode `finalResult` is base64 WAV of the user's
-                            // voice — Gemma hears it directly, no transcription.
-                            print("🗣️ Companion captured voice (\(finalResult.count) b64 chars)")
-                            ClickyAnalytics.trackUserMessageSent(transcript: "[voice]")
-                            self.sendAudioToGemmaWithScreenshot(audioBase64WAV: finalResult)
-                        } else {
-                            self.lastTranscript = finalResult
-                            print("🗣️ Companion received transcript: \(finalResult)")
-                            ClickyAnalytics.trackUserMessageSent(transcript: finalResult)
-                            self.sendTranscriptToClaudeWithScreenshot(transcript: finalResult)
-                        }
+                        // `finalResult` is base64 WAV of the user's voice — Gemma
+                        // hears it directly, there is no transcription.
+                        print("🗣️ Companion captured voice (\(finalResult.count) b64 chars)")
+                        self.sendAudioToGemmaWithScreenshot(audioBase64WAV: finalResult)
                     }
                 )
             }
@@ -620,7 +506,6 @@ final class CompanionManager: ObservableObject {
             // before the async startPushToTalk had a chance to begin recording.
             // Without this, a quick press-and-release drops the release event and
             // leaves the waveform overlay stuck on screen indefinitely.
-            ClickyAnalytics.trackPushToTalkReleased()
             pendingKeyboardShortcutStartTask?.cancel()
             pendingKeyboardShortcutStartTask = nil
             buddyDictationManager.stopPushToTalkFromKeyboardShortcut()
@@ -667,207 +552,6 @@ final class CompanionManager: ObservableObject {
     """
 
     // MARK: - AI Response Pipeline
-
-    /// Captures a screenshot, sends it along with the transcript to Claude,
-    /// and plays the response aloud via ElevenLabs TTS. The cursor stays in
-    /// the spinner/processing state until TTS audio begins playing.
-    /// Claude's response may include a [POINT:x,y:label] tag which triggers
-    /// the buddy to fly to that element on screen.
-    private func sendTranscriptToClaudeWithScreenshot(transcript: String) {
-        currentResponseTask?.cancel()
-        stopActiveTTSClientPlayback()
-
-        currentResponseTask = Task {
-            // Stay in processing (spinner) state — no streaming text displayed
-            voiceState = .processing
-
-            do {
-                // Capture all connected screens so the AI has full context
-                let screenCaptures = try await CompanionScreenCaptureUtility.captureAllScreensAsJPEG()
-
-                guard !Task.isCancelled else { return }
-
-                // Build image labels with the actual screenshot pixel dimensions
-                // so Claude's coordinate space matches the image it sees. We
-                // scale from screenshot pixels to display points ourselves.
-                let labeledImages = screenCaptures.map { capture in
-                    let dimensionInfo = " (image dimensions: \(capture.screenshotWidthInPixels)x\(capture.screenshotHeightInPixels) pixels)"
-                    return (data: capture.imageData, label: capture.label + dimensionInfo)
-                }
-
-                // Pass conversation history so Claude remembers prior exchanges
-                let historyForAPI = conversationHistory.map { entry in
-                    (userPlaceholder: entry.userTranscript, assistantResponse: entry.assistantResponse)
-                }
-
-                // In local mode, speak each sentence the instant the model finishes
-                // it — synthesizing sentence N's audio while the model is still
-                // generating sentence N+1. This overlaps the LLM and TTS stages
-                // instead of running them back-to-back, slashing time-to-first-audio.
-                let useStreamingTTS = isLocalModeEnabled
-                let sentenceExtractor = IncrementalSentenceExtractor()
-                let (sentenceStream, sentenceContinuation) = AsyncStream.makeStream(of: String.self)
-                var streamingTTSConsumerTask: Task<Void, Never>? = nil
-
-                if useStreamingTTS {
-                    let kokoroClient = localKokoroTTSClient
-                    streamingTTSConsumerTask = Task { @MainActor in
-                        var hasStartedSpeaking = false
-                        // Sentences arrive in order; awaiting each enqueue keeps
-                        // playback order correct while still overlapping synthesis
-                        // with the previous chunk's playback.
-                        for await completedSentence in sentenceStream {
-                            if Task.isCancelled { break }
-                            do {
-                                try await kokoroClient.enqueueSpeechChunk(completedSentence)
-                                if !hasStartedSpeaking {
-                                    hasStartedSpeaking = true
-                                    self.voiceState = .responding
-                                }
-                            } catch {
-                                print("⚠️ Streaming TTS chunk error: \(error)")
-                            }
-                        }
-                    }
-                }
-
-                // Ensure the sentence stream is always closed and the consumer
-                // task torn down, even if the response is cancelled mid-flight.
-                defer {
-                    sentenceContinuation.finish()
-                    streamingTTSConsumerTask?.cancel()
-                }
-
-                let (fullResponseText, _) = try await analyzeImageStreamingWithActiveAIClient(
-                    images: labeledImages,
-                    systemPrompt: Self.companionVoiceResponseSystemPrompt,
-                    conversationHistory: historyForAPI,
-                    userPrompt: transcript,
-                    onTextChunk: { accumulatedText in
-                        guard useStreamingTTS else { return }
-                        for completedSentence in sentenceExtractor.newCompletedSentences(fromAccumulatedText: accumulatedText) {
-                            sentenceContinuation.yield(completedSentence)
-                        }
-                    }
-                )
-
-                guard !Task.isCancelled else { return }
-
-                // Parse the [POINT:...] tag from Claude's response
-                let parseResult = Self.parsePointingCoordinates(from: fullResponseText)
-                let spokenText = parseResult.spokenText
-
-                // Handle element pointing if Claude returned coordinates.
-                // Switch to idle BEFORE setting the location so the triangle
-                // becomes visible and can fly to the target. Without this, the
-                // spinner hides the triangle and the flight animation is invisible.
-                let hasPointCoordinate = parseResult.coordinate != nil
-                if hasPointCoordinate {
-                    voiceState = .idle
-                }
-
-                // Pick the screen capture matching Claude's screen number,
-                // falling back to the cursor screen if not specified.
-                let targetScreenCapture: CompanionScreenCapture? = {
-                    if let screenNumber = parseResult.screenNumber,
-                       screenNumber >= 1 && screenNumber <= screenCaptures.count {
-                        return screenCaptures[screenNumber - 1]
-                    }
-                    return screenCaptures.first(where: { $0.isCursorScreen })
-                }()
-
-                if let pointCoordinate = parseResult.coordinate,
-                   let targetScreenCapture {
-                    // Claude's coordinates are in the screenshot's pixel space
-                    // (top-left origin, e.g. 1280x831). Scale to the display's
-                    // point space (e.g. 1512x982), then convert to AppKit global coords.
-                    let screenshotWidth = CGFloat(targetScreenCapture.screenshotWidthInPixels)
-                    let screenshotHeight = CGFloat(targetScreenCapture.screenshotHeightInPixels)
-                    let displayWidth = CGFloat(targetScreenCapture.displayWidthInPoints)
-                    let displayHeight = CGFloat(targetScreenCapture.displayHeightInPoints)
-                    let displayFrame = targetScreenCapture.displayFrame
-
-                    // Clamp to screenshot coordinate space
-                    let clampedX = max(0, min(pointCoordinate.x, screenshotWidth))
-                    let clampedY = max(0, min(pointCoordinate.y, screenshotHeight))
-
-                    // Scale from screenshot pixels to display points
-                    let displayLocalX = clampedX * (displayWidth / screenshotWidth)
-                    let displayLocalY = clampedY * (displayHeight / screenshotHeight)
-
-                    // Convert from top-left origin (screenshot) to bottom-left origin (AppKit)
-                    let appKitY = displayHeight - displayLocalY
-
-                    // Convert display-local coords to global screen coords
-                    let globalLocation = CGPoint(
-                        x: displayLocalX + displayFrame.origin.x,
-                        y: appKitY + displayFrame.origin.y
-                    )
-
-                    detectedElementScreenLocation = globalLocation
-                    detectedElementDisplayFrame = displayFrame
-                    ClickyAnalytics.trackElementPointed(elementLabel: parseResult.elementLabel)
-                    print("🎯 Element pointing: (\(Int(pointCoordinate.x)), \(Int(pointCoordinate.y))) → \"\(parseResult.elementLabel ?? "element")\"")
-                } else {
-                    print("🎯 Element pointing: \(parseResult.elementLabel ?? "no element")")
-                }
-
-                // Save this exchange to conversation history (with the point tag
-                // stripped so it doesn't confuse future context)
-                conversationHistory.append((
-                    userTranscript: transcript,
-                    assistantResponse: spokenText
-                ))
-
-                // Keep only the last 10 exchanges to avoid unbounded context growth
-                if conversationHistory.count > 10 {
-                    conversationHistory.removeFirst(conversationHistory.count - 10)
-                }
-
-                print("🧠 Conversation history: \(conversationHistory.count) exchanges")
-
-                ClickyAnalytics.trackAIResponseReceived(response: spokenText)
-
-                // Play the response via TTS. Keep the spinner (processing state)
-                // until the audio actually starts playing, then switch to responding.
-                if useStreamingTTS {
-                    // Most sentences were already spoken as they streamed in. Flush
-                    // any trailing partial sentence (the [POINT:...] tag is already
-                    // excluded since it lives past the first '['), then wait for all
-                    // sentences to finish synthesizing/enqueuing. Playback continues
-                    // on the Kokoro client's own queue after this returns.
-                    let remainingSpokenText = sentenceExtractor.remainingSpeakableText(fromFinalText: fullResponseText)
-                    if !remainingSpokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        sentenceContinuation.yield(remainingSpokenText)
-                    }
-                    sentenceContinuation.finish()
-                    await streamingTTSConsumerTask?.value
-                } else if !spokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    do {
-                        try await speakTextWithActiveTTSClient(spokenText)
-                        // speakText returns after player.play() — audio is now playing
-                        voiceState = .responding
-                    } catch {
-                        ClickyAnalytics.trackTTSError(error: error.localizedDescription)
-                        print("⚠️ TTS error: \(error)")
-                        speakCreditsErrorFallback()
-                    }
-                }
-            } catch is CancellationError {
-                // User spoke again — response was interrupted
-            } catch {
-                ClickyAnalytics.trackResponseError(error: error.localizedDescription)
-                print("⚠️ Companion response error: \(error)")
-                speakCreditsErrorFallback()
-            }
-
-            if !Task.isCancelled {
-                voiceState = .idle
-                scheduleTransientHideIfNeeded()
-            }
-        }
-    }
-
     /// Local mode: send the user's recorded voice plus screenshot(s) straight to
     /// the Gemma 4 multimodal model (litert-lm). Gemma hears the audio and sees the
     /// screen in one pass — no transcription step. Mirrors the Claude path's
@@ -944,7 +628,6 @@ final class CompanionManager: ObservableObject {
                 }
                 applyElementPointing(parseResult, screenCaptures: screenCaptures)
 
-                ClickyAnalytics.trackAIResponseReceived(response: parseResult.spokenText)
 
                 // Flush the trailing partial sentence, then wait for all sentences
                 // to finish synthesizing/enqueuing (playback continues on its queue).
@@ -957,9 +640,8 @@ final class CompanionManager: ObservableObject {
             } catch is CancellationError {
                 // User spoke again — response was interrupted
             } catch {
-                ClickyAnalytics.trackResponseError(error: error.localizedDescription)
                 print("⚠️ Gemma response error: \(error)")
-                speakCreditsErrorFallback()
+                speakLocalErrorFallback()
             }
 
             if !Task.isCancelled {
@@ -1016,7 +698,6 @@ final class CompanionManager: ObservableObject {
 
         detectedElementScreenLocation = globalLocation
         detectedElementDisplayFrame = displayFrame
-        ClickyAnalytics.trackElementPointed(elementLabel: parseResult.elementLabel)
         print("🎯 Element pointing: (\(Int(pointCoordinate.x)), \(Int(pointCoordinate.y))) → \"\(parseResult.elementLabel ?? "element")\"")
     }
 
@@ -1050,11 +731,11 @@ final class CompanionManager: ObservableObject {
         }
     }
 
-    /// Speaks a hardcoded error message using macOS system TTS when API
-    /// credits run out. Uses NSSpeechSynthesizer so it works even when
-    /// ElevenLabs is down.
-    private func speakCreditsErrorFallback() {
-        let utterance = "I'm all out of credits. Please DM Farza and tell him to bring me back to life."
+    /// Speaks a hardcoded error message using macOS system TTS when the local
+    /// model or TTS server can't be reached. Uses NSSpeechSynthesizer so it works
+    /// even if the Kokoro server is down.
+    private func speakLocalErrorFallback() {
+        let utterance = "I couldn't reach my local model. Make sure the local servers are running."
         let synthesizer = NSSpeechSynthesizer()
         synthesizer.startSpeaking(utterance)
         voiceState = .responding
@@ -1150,7 +831,6 @@ final class CompanionManager: ObservableObject {
             forTimes: [NSValue(time: demoTriggerTime)],
             queue: .main
         ) { [weak self] in
-            ClickyAnalytics.trackOnboardingDemoTriggered()
             self?.performOnboardingDemoInteraction()
         }
 
@@ -1161,7 +841,6 @@ final class CompanionManager: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             guard let self else { return }
-            ClickyAnalytics.trackOnboardingVideoCompleted()
             self.onboardingVideoOpacity = 0.0
             // Wait for the 2s fade-out animation to complete before tearing down
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
@@ -1274,14 +953,16 @@ final class CompanionManager: ObservableObject {
                     return
                 }
 
-                let dimensionInfo = " (image dimensions: \(cursorScreenCapture.screenshotWidthInPixels)x\(cursorScreenCapture.screenshotHeightInPixels) pixels)"
-                let labeledImages = [(data: cursorScreenCapture.imageData, label: cursorScreenCapture.label + dimensionInfo)]
+                let imageLabel = "\(cursorScreenCapture.label) (image dimensions: \(cursorScreenCapture.screenshotWidthInPixels)x\(cursorScreenCapture.screenshotHeightInPixels) pixels)"
 
-                let (fullResponseText, _) = try await analyzeImageStreamingWithActiveAIClient(
-                    images: labeledImages,
+                // Image-only (no audio) call to the local Gemma model. reset=true so
+                // this throwaway demo turn doesn't pollute the user's conversation.
+                let (fullResponseText, _) = try await liteRTLMClient.streamResponse(
+                    images: [cursorScreenCapture.imageData],
+                    imageLabels: [imageLabel],
                     systemPrompt: Self.onboardingDemoSystemPrompt,
-                    conversationHistory: [],
-                    userPrompt: "look around my screen and find something interesting to point at",
+                    resetConversation: true,
+                    textInstructionOverride: "look around my screen and find something interesting to point at",
                     onTextChunk: { _ in }
                 )
 

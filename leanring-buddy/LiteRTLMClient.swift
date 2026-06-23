@@ -47,11 +47,12 @@ final class LiteRTLMClient {
     ///   - resetConversation: start a fresh server-side conversation (used on the
     ///     first turn after the app launches).
     func streamResponse(
-        audioBase64WAV: String,
+        audioBase64WAV: String = "",
         images: [Data],
         imageLabels: [String],
         systemPrompt: String,
         resetConversation: Bool,
+        textInstructionOverride: String? = nil,
         onTextChunk: @MainActor @Sendable (String) -> Void
     ) async throws -> (text: String, duration: TimeInterval) {
         let startTime = Date()
@@ -69,7 +70,7 @@ final class LiteRTLMClient {
         if !imageLabels.isEmpty {
             instructionText += imageLabels.joined(separator: "\n") + "\n"
         }
-        instructionText += "the user just spoke to you. respond to what they said."
+        instructionText += textInstructionOverride ?? "the user just spoke to you. respond to what they said."
 
         let base64Images = images.map { $0.base64EncodedString() }
 

@@ -109,8 +109,21 @@ class GemmaMultimodalEngine:
         self._current_system_prompt = system_prompt
 
     def stream_response(self, system_prompt, audio_b64, images, text, reset):
-        """Yields response text tokens for one turn. Caller must consume fully."""
-        with self._lock:
+        """Yields response text tokens for one turn. Caller must consume fully.
+
+        The engine handles one turn at a time, so we serialize with a lock. We
+        acquire it with a timeout and always release it in `finally` — so a
+        client that disconnects mid-stream (e.g. the app cancels a turn when the
+        user speaks again) can't leave the lock held and wedge every later
+        request. If the engine is genuinely busy, we surface a clear error
+        instead of blocking the new request forever.
+        """
+        acquired = self._lock.acquire(timeout=2)
+        if not acquired:
+            yield {"__error__": "model is busy with another request"}
+            return
+
+        try:
             effective_prompt = system_prompt or self._current_system_prompt or FALLBACK_SYSTEM_PROMPT
             needs_rebuild = (
                 self._conversation is None
@@ -143,6 +156,8 @@ class GemmaMultimodalEngine:
                         token = content_item.get("text", "")
                         if token:
                             yield token
+        finally:
+            self._lock.release()
 
 
 app = FastAPI()

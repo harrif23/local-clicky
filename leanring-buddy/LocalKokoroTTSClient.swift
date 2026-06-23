@@ -7,7 +7,7 @@
 //  127.0.0.1:8880. It returns 24 kHz WAV audio, which AVAudioPlayer handles
 //  directly without any resampling.
 //
-//  Drop-in replacement for ElevenLabsTTSClient — same public interface.
+//  Local text-to-speech client — the only TTS backend Clicky uses.
 //
 //  Supports two modes:
 //  - speakText(_:)           one-shot: synthesize the whole string, then play.
