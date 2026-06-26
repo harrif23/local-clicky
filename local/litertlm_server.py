@@ -36,6 +36,7 @@ import json
 import os
 import sys
 import threading
+import time
 from pathlib import Path
 
 # litert-lm prints a lot of init logging to stderr on import — silence it.
@@ -85,14 +86,25 @@ class GemmaMultimodalEngine:
         self._lock = threading.Lock()
         self._current_system_prompt: str | None = None
         self._conversation = None
+        self._turn_count = 0
 
         print(f"Loading Gemma 4 multimodal model from {model_path} ...", flush=True)
         with _suppress_stderr():
+            # Run token generation on the GPU (Metal on Apple Silicon). Decode —
+            # the token-by-token step you feel as lag — is what the GPU
+            # accelerates most, and offloading it also eases memory pressure on
+            # 16 GB machines where CPU inference competes for RAM.
+            #
+            # Backends are passed as instances (Backend.GPU()) to match the
+            # LiteRT-LM docs. Vision runs on the GPU too, but audio stays on the
+            # CPU: the documented multimodal example only ever puts vision on the
+            # GPU and keeps audio on the CPU, and putting audio on the GPU fails
+            # to create the engine for this Gemma 4 build.
             self._engine = litert_lm.Engine(
                 model_path,
-                backend=litert_lm.Backend.CPU,
-                audio_backend=litert_lm.Backend.CPU,
-                vision_backend=litert_lm.Backend.CPU,
+                backend=litert_lm.Backend.GPU(),
+                audio_backend=litert_lm.Backend.CPU(),
+                vision_backend=litert_lm.Backend.GPU(),
             )
             self._engine.__enter__()
         print("Gemma 4 ready.", flush=True)
@@ -115,8 +127,13 @@ class GemmaMultimodalEngine:
         acquire it with a timeout and always release it in `finally` — so a
         client that disconnects mid-stream (e.g. the app cancels a turn when the
         user speaks again) can't leave the lock held and wedge every later
-        request. If the engine is genuinely busy, we surface a clear error
-        instead of blocking the new request forever.
+        request.
+
+        A new turn WAITS in line for the previous one rather than erroring out:
+        when the user re-presses, the app drops the old HTTP connection, the old
+        generation aborts at its next token and releases the lock, and this
+        waiting request then proceeds. The long timeout is only a last-resort
+        backstop against a genuinely stuck generation.
         """
         acquired = self._lock.acquire(timeout=2)
         if not acquired:
@@ -124,6 +141,8 @@ class GemmaMultimodalEngine:
             return
 
         try:
+            self._turn_count += 1
+            turn_number = self._turn_count
             effective_prompt = system_prompt or self._current_system_prompt or FALLBACK_SYSTEM_PROMPT
             needs_rebuild = (
                 self._conversation is None
@@ -132,6 +151,19 @@ class GemmaMultimodalEngine:
             )
             if needs_rebuild:
                 self._rebuild_conversation(effective_prompt)
+
+            # One concise line per turn so the terminal shows that a request
+            # arrived and what it contained (without unsilencing litert-lm's noise).
+            text_preview = (text or "").replace("\n", " ")
+            if len(text_preview) > 60:
+                text_preview = text_preview[:57] + "..."
+            print(
+                f"→ turn {turn_number}: {len(images)} img, "
+                f"audio={'yes' if audio_b64 else 'no'}, "
+                f"text={text_preview!r}"
+                + (" [rebuilt conversation]" if needs_rebuild else ""),
+                flush=True,
+            )
 
             # Build the multimodal user message: screenshots first, then the
             # spoken audio, then any text instruction. Gemma sees the screen,
@@ -146,6 +178,9 @@ class GemmaMultimodalEngine:
             if not content:
                 content.append({"type": "text", "text": "respond to the user."})
 
+            generation_start_time = time.monotonic()
+            time_to_first_token = None
+            token_count = 0
             with _suppress_stderr():
                 for chunk in self._conversation.send_message_async(
                     {"role": "user", "content": content}
@@ -155,7 +190,18 @@ class GemmaMultimodalEngine:
                     for content_item in chunk.get("content", []):
                         token = content_item.get("text", "")
                         if token:
+                            if time_to_first_token is None:
+                                time_to_first_token = time.monotonic() - generation_start_time
+                            token_count += 1
                             yield token
+
+            total_elapsed = time.monotonic() - generation_start_time
+            print(
+                f"← turn {turn_number}: {token_count} tokens, "
+                f"first token {time_to_first_token or total_elapsed:.2f}s, "
+                f"total {total_elapsed:.2f}s",
+                flush=True,
+            )
         finally:
             self._lock.release()
 
