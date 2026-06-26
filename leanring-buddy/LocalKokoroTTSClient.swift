@@ -4,19 +4,27 @@
 //
 //  TTS client for a locally running Kokoro-FastAPI server.
 //  Kokoro-FastAPI exposes an OpenAI-compatible /v1/audio/speech endpoint at
-//  localhost:8880. It returns 24 kHz WAV audio, which AVAudioPlayer handles
+//  127.0.0.1:8880. It returns 24 kHz WAV audio, which AVAudioPlayer handles
 //  directly without any resampling.
 //
-//  Drop-in replacement for ElevenLabsTTSClient — same public interface.
+//  Local text-to-speech client — the only TTS backend Clicky uses.
+//
+//  Supports two modes:
+//  - speakText(_:)           one-shot: synthesize the whole string, then play.
+//  - enqueueSpeechChunk(_:)  streaming: synthesize one sentence at a time and
+//                            play chunks back-to-back. This lets the caller feed
+//                            sentences as the LLM generates them, so audio for
+//                            sentence 1 plays while sentence 2 is still being
+//                            generated — drastically lowering time-to-first-audio.
 //
 
 import AVFoundation
 import Foundation
 
 @MainActor
-final class LocalKokoroTTSClient {
+final class LocalKokoroTTSClient: NSObject {
     /// The URL of the Kokoro-FastAPI speech endpoint.
-    /// Default assumes the server running at http://localhost:8880.
+    /// Default assumes the server running at http://127.0.0.1:8880.
     private let serverURL: URL
     private let session: URLSession
 
@@ -27,8 +35,15 @@ final class LocalKokoroTTSClient {
     /// Retained so audio finishes playing even if the caller drops its reference.
     private var audioPlayer: AVAudioPlayer?
 
+    /// Synthesized-but-not-yet-played audio segments, played strictly in order.
+    private var pendingPlaybackQueue: [Data] = []
+
+    /// Whether a queued segment is currently playing. Guards `playNextQueuedSegment`
+    /// so we never start a second player on top of a playing one.
+    private var isPlayingQueuedSegment = false
+
     init(
-        serverURL: String = "http://localhost:8880/v1/audio/speech",
+        serverURL: String = "http://127.0.0.1:8880/v1/audio/speech",
         voiceName: String = "af_heart"
     ) {
         self.serverURL = URL(string: serverURL)!
@@ -38,11 +53,12 @@ final class LocalKokoroTTSClient {
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 60
         self.session = URLSession(configuration: configuration)
+        super.init()
     }
 
-    /// Sends `text` to the local Kokoro TTS server and plays the resulting audio.
-    /// Kokoro returns 24 kHz WAV — AVAudioPlayer plays it directly.
-    func speakText(_ text: String) async throws {
+    /// Sends `text` to the local Kokoro TTS server and returns the raw WAV audio.
+    /// Does not play anything — the caller decides when/how to play it.
+    private func synthesizeSpeechAudio(_ text: String) async throws -> Data {
         var request = URLRequest(url: serverURL)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -58,7 +74,11 @@ final class LocalKokoroTTSClient {
 
         request.httpBody = try JSONSerialization.data(withJSONObject: requestBody)
 
+        let synthesisStartTime = Date()
         let (data, response) = try await session.data(for: request)
+        let synthesisElapsedSeconds = Date().timeIntervalSince(synthesisStartTime)
+        print(String(format: "⏱️ Kokoro TTS: %.2fs to synthesize %d chars (%dKB audio)",
+                     synthesisElapsedSeconds, text.count, data.count / 1024))
 
         guard let httpResponse = response as? HTTPURLResponse else {
             throw NSError(domain: "LocalKokoroTTS", code: -1,
@@ -71,22 +91,83 @@ final class LocalKokoroTTSClient {
                           userInfo: [NSLocalizedDescriptionKey: "Kokoro TTS error (\(httpResponse.statusCode)): \(errorBody)"])
         }
 
+        return data
+    }
+
+    /// One-shot: synthesize the whole `text` and play it. Returns once playback
+    /// has started (after `player.play()`).
+    func speakText(_ text: String) async throws {
+        let audioData = try await synthesizeSpeechAudio(text)
         try Task.checkCancellation()
 
-        let player = try AVAudioPlayer(data: data)
+        let player = try AVAudioPlayer(data: audioData)
         self.audioPlayer = player
         player.play()
-        print("🔊 Kokoro TTS: playing \(data.count / 1024)KB audio")
+        print("🔊 Kokoro TTS: playing \(audioData.count / 1024)KB audio")
     }
 
-    /// Whether TTS audio is currently playing back.
+    /// Streaming: synthesize a single sentence/chunk and append it to the playback
+    /// queue. Chunks play strictly in the order this method is awaited, and a chunk
+    /// begins synthesizing while the previous chunk is still playing — so the
+    /// caller should `await` these sequentially (one per sentence) as the LLM
+    /// produces them. Returns once this chunk's audio has been synthesized and
+    /// enqueued (not when it finishes playing).
+    func enqueueSpeechChunk(_ text: String) async throws {
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedText.isEmpty else { return }
+
+        let audioData = try await synthesizeSpeechAudio(trimmedText)
+        try Task.checkCancellation()
+
+        pendingPlaybackQueue.append(audioData)
+        if !isPlayingQueuedSegment {
+            playNextQueuedSegment()
+        }
+    }
+
+    /// Starts playback of the next queued audio segment, if any.
+    private func playNextQueuedSegment() {
+        guard !pendingPlaybackQueue.isEmpty else {
+            isPlayingQueuedSegment = false
+            return
+        }
+
+        isPlayingQueuedSegment = true
+        let audioData = pendingPlaybackQueue.removeFirst()
+
+        do {
+            let player = try AVAudioPlayer(data: audioData)
+            player.delegate = self
+            self.audioPlayer = player
+            player.play()
+            print("🔊 Kokoro TTS: playing \(audioData.count / 1024)KB chunk (\(pendingPlaybackQueue.count) queued)")
+        } catch {
+            // If one chunk fails to decode, skip it and keep the queue moving.
+            print("⚠️ Kokoro TTS: failed to play chunk: \(error)")
+            playNextQueuedSegment()
+        }
+    }
+
+    /// Whether TTS audio is currently playing back, or more is queued to play.
     var isPlaying: Bool {
-        audioPlayer?.isPlaying ?? false
+        (audioPlayer?.isPlaying ?? false) || !pendingPlaybackQueue.isEmpty
     }
 
-    /// Stops any in-progress playback immediately.
+    /// Stops any in-progress playback immediately and clears the queue.
     func stopPlayback() {
         audioPlayer?.stop()
         audioPlayer = nil
+        pendingPlaybackQueue.removeAll()
+        isPlayingQueuedSegment = false
+    }
+}
+
+extension LocalKokoroTTSClient: AVAudioPlayerDelegate {
+    /// When a queued segment finishes, advance to the next one. The delegate
+    /// callback is nonisolated, so hop back to the main actor to touch state.
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor in
+            self.playNextQueuedSegment()
+        }
     }
 }

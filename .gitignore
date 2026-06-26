@@ -7,3 +7,7 @@ releases/
 .claude/
 coding-plans/
 local/venv/
+
+# coverage artifact
+default.profraw
+*.profraw

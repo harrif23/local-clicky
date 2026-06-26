@@ -19,140 +19,75 @@ Here's the [original tweet](https://x.com/FarzaTV/status/2041314633978659092) th
 
 This is the open-source version of Clicky for those that want to hack on it, build their own features, or just see how it works under the hood.
 
-## Get started with Claude Code
+> **This fork is fully local.** All cloud APIs (Anthropic, AssemblyAI, ElevenLabs) and the Cloudflare Worker have been removed. Clicky now runs entirely on-device against a local Gemma 4 multimodal model and a local Kokoro TTS server. Nothing leaves your machine.
 
-The fastest way to get this running is with [Claude Code](https://docs.anthropic.com/en/docs/claude-code).
+## Setup
 
-Once you get Claude running, paste this:
-
-```
-Hi Claude.
-
-Clone https://github.com/farzaa/clicky.git into my current directory.
-
-Then read the CLAUDE.md. I want to get Clicky running locally on my Mac.
-
-Help me set up everything — the Cloudflare Worker with my own API keys, the proxy URLs, and getting it building in Xcode. Walk me through it.
-```
-
-That's it. It'll clone the repo, read the docs, and walk you through the whole setup. Once you're running you can just keep talking to it — build features, fix bugs, whatever. Go crazy.
-
-## Manual setup
-
-If you want to do it yourself, here's the deal.
+Full step-by-step instructions live in [`LOCAL_SETUP.md`](LOCAL_SETUP.md). The short version:
 
 ### Prerequisites
 
-- macOS 14.2+ (for ScreenCaptureKit)
+- macOS 14.2+ (for ScreenCaptureKit), Apple Silicon recommended
 - Xcode 15+
-- Node.js 18+ (for the Cloudflare Worker)
-- A [Cloudflare](https://cloudflare.com) account (free tier works)
-- API keys for: [Anthropic](https://console.anthropic.com), [AssemblyAI](https://www.assemblyai.com), [ElevenLabs](https://elevenlabs.io)
+- Python 3.10+ (for the two local model servers)
+- Models under `~/models/`:
+  - `gemma4-e2b/gemma-4-E2B-it.litertlm` (Gemma 4 E2B for LiteRT-LM)
+  - `kokoro/kokoro-v1.0.int8.onnx` + `kokoro/voices-v1.0.bin` (Kokoro TTS)
 
-### 1. Set up the Cloudflare Worker
-
-The Worker is a tiny proxy that holds your API keys. The app talks to the Worker, the Worker talks to the APIs. This way your keys never ship in the app binary.
-
-```bash
-cd worker
-npm install
-```
-
-Now add your secrets. Wrangler will prompt you to paste each one:
+### 1. Start the local servers
 
 ```bash
-npx wrangler secret put ANTHROPIC_API_KEY
-npx wrangler secret put ASSEMBLYAI_API_KEY
-npx wrangler secret put ELEVENLABS_API_KEY
+cd local
+python3 -m venv venv
+./venv/bin/pip install litert-lm fastapi uvicorn kokoro-onnx soundfile
+
+./start_litertlm.sh   # Gemma 4 multimodal on :8080
+./start_kokoro.sh     # Kokoro TTS on :8880
 ```
 
-For the ElevenLabs voice ID, open `wrangler.toml` and set it there (it's not sensitive):
+Check both: `curl -s http://127.0.0.1:8080/health` and `:8880/health` should return `{"status":"ok"}`.
 
-```toml
-[vars]
-ELEVENLABS_VOICE_ID = "your-voice-id-here"
-```
-
-Deploy it:
-
-```bash
-npx wrangler deploy
-```
-
-It'll give you a URL like `https://your-worker-name.your-subdomain.workers.dev`. Copy that.
-
-### 2. Run the Worker locally (for development)
-
-If you want to test changes to the Worker without deploying:
-
-```bash
-cd worker
-npx wrangler dev
-```
-
-This starts a local server (usually `http://localhost:8787`) that behaves exactly like the deployed Worker. You'll need to create a `.dev.vars` file in the `worker/` directory with your keys:
-
-```
-ANTHROPIC_API_KEY=sk-ant-...
-ASSEMBLYAI_API_KEY=...
-ELEVENLABS_API_KEY=...
-ELEVENLABS_VOICE_ID=...
-```
-
-Then update the proxy URLs in the Swift code to point to `http://localhost:8787` instead of the deployed Worker URL while developing. Grep for `clicky-proxy` to find them all.
-
-### 3. Update the proxy URLs in the app
-
-The app has the Worker URL hardcoded in a few places. Search for `your-worker-name.your-subdomain.workers.dev` and replace it with your Worker URL:
-
-```bash
-grep -r "clicky-proxy" leanring-buddy/
-```
-
-You'll find it in:
-- `CompanionManager.swift` — Claude chat + ElevenLabs TTS
-- `AssemblyAIStreamingTranscriptionProvider.swift` — AssemblyAI token endpoint
-
-### 4. Open in Xcode and run
+### 2. Open in Xcode and run
 
 ```bash
 open leanring-buddy.xcodeproj
 ```
 
-In Xcode:
-1. Select the `leanring-buddy` scheme (yes, the typo is intentional, long story)
+1. Select the `leanring-buddy` scheme (the typo is intentional, long story)
 2. Set your signing team under Signing & Capabilities
 3. Hit **Cmd + R** to build and run
 
-The app will appear in your menu bar (not the dock). Click the icon to open the panel, grant the permissions it asks for, and you're good.
+The app appears in your menu bar (not the dock). Click the icon, grant permissions, hold **Control + Option** and talk.
 
 ### Permissions the app needs
 
 - **Microphone** — for push-to-talk voice capture
 - **Accessibility** — for the global keyboard shortcut (Control + Option)
-- **Screen Recording** — for taking screenshots when you use the hotkey
-- **Screen Content** — for ScreenCaptureKit access
+- **Screen Recording** + **Screen Content** — for screenshots via ScreenCaptureKit
 
 ## Architecture
 
-If you want the full technical breakdown, read `CLAUDE.md`. But here's the short version:
+Full breakdown in [`AGENTS.md`](AGENTS.md) (a.k.a. `CLAUDE.md`). Short version:
 
-**Menu bar app** (no dock icon) with two `NSPanel` windows — one for the control panel dropdown, one for the full-screen transparent cursor overlay. Push-to-talk streams audio over a websocket to AssemblyAI, sends the transcript + screenshot to Claude via streaming SSE, and plays the response through ElevenLabs TTS. Claude can embed `[POINT:x,y:label:screenN]` tags in its responses to make the cursor fly to specific UI elements across multiple monitors. All three APIs are proxied through a Cloudflare Worker.
+**Menu bar app** (no dock icon) with two `NSPanel` windows — the control panel dropdown and a full-screen transparent cursor overlay. Push-to-talk records your voice and sends the audio + a screenshot straight to a local **Gemma 4** model (served by LiteRT-LM) — Gemma hears the voice, sees the screen, and streams the reply in one pass (no separate transcription). The reply is spoken sentence-by-sentence through a local **Kokoro** TTS server. Gemma embeds `[POINT:x,y:label:screenN]` tags to make the cursor fly to specific UI elements across multiple monitors.
 
 ## Project structure
 
 ```
-leanring-buddy/          # Swift source (yes, the typo stays)
-  CompanionManager.swift    # Central state machine
-  CompanionPanelView.swift  # Menu bar panel UI
-  ClaudeAPI.swift           # Claude streaming client
-  ElevenLabsTTSClient.swift # Text-to-speech playback
-  OverlayWindow.swift       # Blue cursor overlay
-  AssemblyAI*.swift         # Real-time transcription
-  BuddyDictation*.swift     # Push-to-talk pipeline
-worker/                  # Cloudflare Worker proxy
-  src/index.ts              # Three routes: /chat, /tts, /transcribe-token
-CLAUDE.md                # Full architecture doc (agents read this)
+leanring-buddy/             # Swift source (yes, the typo stays)
+  CompanionManager.swift       # Central state machine
+  CompanionPanelView.swift     # Menu bar panel UI
+  LiteRTLMClient.swift         # Streams voice+image → Gemma over SSE
+  LiteRTLMAudioCaptureProvider.swift  # Captures push-to-talk audio (no STT)
+  LocalKokoroTTSClient.swift   # Local sentence-streaming TTS
+  OverlayWindow.swift          # Blue cursor overlay
+  BuddyDictation*.swift        # Push-to-talk pipeline
+local/                      # Local model servers (Python)
+  litertlm_server.py           # Gemma 4 multimodal — /respond (SSE)
+  kokoro_server.py             # Kokoro TTS — /v1/audio/speech
+  start_litertlm.sh, start_kokoro.sh
+AGENTS.md                   # Full architecture doc (agents read this)
+LOCAL_SETUP.md              # Local setup guide
 ```
 
 ## Contributing

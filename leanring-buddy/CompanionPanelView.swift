@@ -29,13 +29,7 @@ struct CompanionPanelView: View {
                 Spacer()
                     .frame(height: 12)
 
-                modelPickerRow
-                    .padding(.horizontal, 16)
-
-                Spacer()
-                    .frame(height: 4)
-
-                localModeToggleRow
+                localBackendStatusRow
                     .padding(.horizontal, 16)
             }
 
@@ -602,80 +596,26 @@ struct CompanionPanelView: View {
         .padding(.vertical, 4)
     }
 
-    // MARK: - Model Picker
+    // MARK: - Local Backend Status
 
-    private var modelPickerRow: some View {
-        HStack {
-            Text("Model")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundColor(DS.Colors.textSecondary)
+    /// Clicky is local-only; this just shows which on-device backends are in use.
+    private var localBackendStatusRow: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "cpu")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(DS.Colors.textTertiary)
+                .frame(width: 16)
 
-            Spacer()
-
-            HStack(spacing: 0) {
-                modelOptionButton(label: "Sonnet", modelID: "claude-sonnet-4-6")
-                modelOptionButton(label: "Opus", modelID: "claude-opus-4-6")
-            }
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.white.opacity(0.06))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(DS.Colors.borderSubtle, lineWidth: 0.5)
-            )
-        }
-        .padding(.vertical, 4)
-    }
-
-    private func modelOptionButton(label: String, modelID: String) -> some View {
-        let isSelected = companionManager.selectedModel == modelID
-        return Button(action: {
-            companionManager.setSelectedModel(modelID)
-        }) {
-            Text(label)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(isSelected ? DS.Colors.textPrimary : DS.Colors.textTertiary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(isSelected ? Color.white.opacity(0.1) : Color.clear)
-                )
-        }
-        .buttonStyle(.plain)
-        .pointerCursor()
-    }
-
-    // MARK: - Local Mode Toggle
-
-    private var localModeToggleRow: some View {
-        HStack {
-            HStack(spacing: 8) {
-                Image(systemName: "cpu")
-                    .font(.system(size: 12, weight: .medium))
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Running locally")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(DS.Colors.textSecondary)
+                Text("Gemma 4 (LiteRT-LM) · Kokoro")
+                    .font(.system(size: 10))
                     .foregroundColor(DS.Colors.textTertiary)
-                    .frame(width: 16)
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Local Mode")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(DS.Colors.textSecondary)
-                    Text(companionManager.isLocalModeEnabled ? "llama.cpp · Whisper · Kokoro" : "Claude · AssemblyAI · ElevenLabs")
-                        .font(.system(size: 10))
-                        .foregroundColor(DS.Colors.textTertiary)
-                }
             }
 
             Spacer()
-
-            Toggle("", isOn: Binding(
-                get: { companionManager.isLocalModeEnabled },
-                set: { companionManager.setLocalModeEnabled($0) }
-            ))
-            .labelsHidden()
-            .tint(DS.Colors.accent)
-            .scaleEffect(0.8)
         }
         .padding(.vertical, 4)
     }
